@@ -91,6 +91,12 @@ const BUNDLE = {
   object_id: "00000000-0000-0000-0000-000000000001",
   tenant_id: "84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa",
 }
+const ORGANIZATION_BUNDLE = {
+  ...BUNDLE,
+  account_type: "organization",
+  tenant_id: "00000000-0000-0000-0000-000000000003",
+  client_id: "00000000-0000-0000-0000-000000000004",
+}
 const PNG = "data:image/png;base64,iVBORw0KGgo="
 
 function json(body, status = 200) {
@@ -168,8 +174,9 @@ function chatFrames({ answer = "BANANA", itemValue = "Success", errorCode, messa
 function makeWs(framesFor) {
   return class FakeWebSocket {
     static last = null
-    constructor(url) {
+    constructor(url, options) {
       this.url = url
+      this.options = options
       this.sent = []
       this.closed = false
       FakeWebSocket.last = this
@@ -487,6 +494,57 @@ describe("plugin", () => {
     const { plugin } = makePlugin()
     const result = await plugin.auth.methods[0].authorize({ bundle: JSON.stringify({ refresh_token: "rt" }) })
     expect(result.type).toBe("failed")
+  })
+
+  test("organization sign-in and renewal use the tenant and original OAuth client", async () => {
+    const { plugin, fetch } = makePlugin()
+    const result = await plugin.auth.methods[0].authorize({ bundle: JSON.stringify(ORGANIZATION_BUNDLE) })
+    expect(result.type).toBe("success")
+    expect(JSON.parse(result.key)).toEqual({ ...ORGANIZATION_BUNDLE, refresh_token: "rt-2" })
+    const record = { ...result, type: "oauth" }
+    const renewed = await plugin.auth.refresh(record)
+    expect(JSON.parse(renewed.key)).toEqual(JSON.parse(result.key))
+    expect(await plugin.auth.usage(async () => record)).toEqual({ windows: [] })
+    expect(fetch.calls).toHaveLength(2)
+    for (const [index, call] of fetch.calls.entries()) {
+      expect(call.url).toBe(`https://login.microsoftonline.com/${ORGANIZATION_BUNDLE.tenant_id}/oauth2/v2.0/token`)
+      expect(call.init.body.get("client_id")).toBe(ORGANIZATION_BUNDLE.client_id)
+      expect(call.init.body.get("scope")).toContain("https://substrate.office.com/sydney/.default")
+      expect(call.init.body.get("refresh_token")).toBe(index === 0 ? "rt-1" : "rt-2")
+      expect(call.init.headers.origin).toBeUndefined()
+      expect(call.init.redirect).toBe("error")
+    }
+  })
+
+  test("organization sign-in rejects invalid tenant or missing client before sending credentials", async () => {
+    const { plugin, fetch } = makePlugin()
+    for (const override of [{ tenant_id: "https://example.test" }, { client_id: "" }]) {
+      const result = await plugin.auth.methods[0].authorize({ bundle: { ...ORGANIZATION_BUNDLE, ...override } })
+      expect(result).toMatchObject({ type: "failed", error: expect.stringContaining("Organization sign-in requires") })
+    }
+    expect(fetch.calls).toHaveLength(0)
+  })
+
+  test("organization chat uses Office Web and attaches uploaded images", async () => {
+    const { plugin, getAuth, fetch, ws } = makePlugin({ stored: oauthRecord({ key: JSON.stringify(ORGANIZATION_BUNDLE) }) })
+    const response = await callChat(plugin, getAuth, {
+      model: "auto",
+      messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: PNG } }] }],
+    })
+    expect(response.status).toBe(200)
+    expect((await response.json()).choices[0].message.content).toBe("BANANA")
+    const [upload] = fetch.calls
+    expect(upload.init.body).toBeInstanceOf(URLSearchParams)
+    expect(upload.init.body.get("FileBase64")).toBe(PNG)
+    expect(upload.init.headers.origin).toBe("https://copilot.cloud.microsoft")
+    const socket = new URL(ws.last.url)
+    expect(socket.pathname).toEndWith(`${ORGANIZATION_BUNDLE.object_id}@${ORGANIZATION_BUNDLE.tenant_id}`)
+    expect(socket.searchParams.get("scenario")).toBe("OfficeWebIncludedCopilot")
+    expect(socket.searchParams.get("licenseType")).toBe("Starter")
+    expect(socket.searchParams.get("clientrequestid")).toBe(ws.last.chatRequest.requestId)
+    expect(socket.searchParams.get("X-SessionId")).toBe(ws.last.chatRequest.sessionId)
+    expect(ws.last.options.headers.origin).toBe("https://copilot.cloud.microsoft")
+    expect(ws.last.chatRequest.message.messageAnnotations[0].id).toBe("doc-1")
   })
 
   test("non-streaming chat uploads the image, streams via SignalR internally with the stored access token, and returns OpenAI JSON", async () => {

@@ -1,11 +1,12 @@
 # magpie-m365-copilot
 
-Microsoft 365 Copilot for the magpie gateway. This provider plugin exposes the
-consumer `copilot.com` account as an OpenAI-compatible provider with text and
-image input.
+Microsoft 365 Copilot for the magpie gateway. This provider plugin exposes
+personal and organization accounts as an OpenAI-compatible provider with
+text and image input.
 
-The plugin speaks the same HTTP and WebSocket protocol as the `copilot.com` web
-client. It needs no browser at request time.
+The plugin uses the HTTP and WebSocket protocols of the Copilot web clients.
+It needs no browser at request time. The original project is
+[anton1615/magpie-m365-copilot](https://github.com/anton1615/magpie-m365-copilot).
 
 - Provider id: `m365-copilot`
 - Display name: Microsoft 365 Copilot
@@ -16,31 +17,24 @@ client. It needs no browser at request time.
 ## Requirements
 
 - A magpie gateway that supports provider plugins.
-- A Microsoft consumer account with access to Microsoft 365 Copilot.
+- A Microsoft personal or organization account with access to Microsoft 365 Copilot.
 - Network access to `login.microsoftonline.com` and `substrate.office.com`.
 - No npm dependencies. The plugin runs in magpie's Bun runtime.
 
 ## Install
 
-Install straight from GitHub:
+Clone this repository and install the local checkout.
 
 ```sh
-magpie plugin add github:anton1615/magpie-m365-copilot
-magpie plugin autoupdate github:anton1615/magpie-m365-copilot on
-```
-
-Or point magpie at a local checkout:
-
-```sh
-magpie plugin add /path/to/magpie-m365-copilot
+git clone https://github.com/moblc/magpie-m365-copilot-org.git
+cd magpie-m365-copilot-org
+magpie plugin add "$PWD"
 ```
 
 Confirm that magpie loads the provider and its models:
 
 ```sh
 magpie plugin list
-magpie provider show m365-copilot
-magpie provider test m365-copilot
 ```
 
 ## Sign-in bundle
@@ -61,6 +55,27 @@ is one JSON object:
 client. `email` and `object_id` identify the account. `object_id` is the
 substrate account id used in the ChatHub path. `tenant_id` is optional and
 defaults to the consumer substrate tenant shown above.
+
+For an organization account, use a token obtained through your organization's
+authorized Copilot sign-in. Include `account_type`, the Microsoft Entra tenant
+and object IDs, and the client ID of the application that obtained the token.
+
+```json
+{
+  "account_type": "organization",
+  "refresh_token": "refresh-token-from-organization-sign-in",
+  "email": "user@example.org",
+  "object_id": "00000000-0000-0000-0000-000000000001",
+  "tenant_id": "00000000-0000-0000-0000-000000000002",
+  "client_id": "00000000-0000-0000-0000-000000000003"
+}
+```
+
+Run `magpie plugin login m365-copilot` and paste the JSON when prompted. Then
+run `magpie provider test m365-copilot`. Organization accounts use the Office
+Web Included Copilot route. Access depends on the account's Copilot entitlement
+and the organization's tenant policies. Usage meters below apply to personal
+accounts.
 
 Import the bundle through the `m365-copilot` sign-in method. magpie stores the
 exchange result as an OAuth record and renews it before expiry:
@@ -84,7 +99,7 @@ exchange result as an OAuth record and renews it before expiry:
 ```
 
 During sign-in, the plugin exchanges the refresh token and checks
-`UsageStatus`. Microsoft rotates the refresh token on each exchange. The plugin
+`UsageStatus` for personal accounts. Microsoft rotates the refresh token on each exchange. The plugin
 declares `auth.refresh`, `auth.refreshLead` (10 minutes) and `auth.rotating`.
 magpie calls `auth.refresh` before the access token expires, from its background
 keep-alive or before a request, models or usage read, and saves the returned

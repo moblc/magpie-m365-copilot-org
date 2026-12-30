@@ -1,4 +1,4 @@
-// Microsoft 365 Copilot (copilot.com consumer) as a magpie provider plugin.
+// Microsoft 365 Copilot as a magpie provider plugin.
 //
 // Sign-in is a Microsoft refresh token bundle imported through the plugin's
 // auth method. Chat runs over the substrate SignalR Chathub; image inputs are
@@ -18,7 +18,7 @@ import {
   uploadImage,
   usageWindows,
 } from "./src/api.mjs"
-import { CopilotError, DEFAULT_SUBSTRATE_TENANT, bundleKey, clean, credsOf, parseBundle } from "./src/creds.mjs"
+import { CopilotError, bundleKey, clean, credsOf } from "./src/creds.mjs"
 import { flattenMessages, resolveImage } from "./src/prompt.mjs"
 import { CHAT_BASE, DEFAULT_MODEL_ID, MODEL_TONES, NPM, modelRows } from "./src/models.mjs"
 import { parseToolReply, resolveTools, toOpenAIToolCalls } from "./src/tools.mjs"
@@ -107,7 +107,7 @@ export function createPlugin({
       async refresh(auth) {
         const creds = credsOf(auth)
         if (!creds) return undefined
-        const fresh = await exchangeRefreshToken(creds.refresh_token, { fetchImpl })
+        const fresh = await exchangeRefreshToken(creds.refresh_token, { creds, fetchImpl })
         const rotated = { ...creds, refresh_token: fresh.refreshToken }
         return {
           access: fresh.accessToken,
@@ -131,33 +131,32 @@ export function createPlugin({
             {
               type: "text",
               key: "bundle",
-              message: "Sign-in bundle JSON: {refresh_token, email, object_id, tenant_id}",
+              message: "Sign-in bundle JSON (organization accounts also require account_type, tenant_id and client_id)",
             },
           ],
           async authorize(inputs = {}) {
             const raw = typeof inputs === "string" ? inputs : inputs?.bundle ?? inputs?.key ?? inputs
-            const parsed = parseBundle(typeof raw === "string" ? raw : JSON.stringify(raw ?? {}))
             const meta = inputs && typeof inputs === "object" ? inputs : {}
-            const creds = {
-              refresh_token: clean(parsed.refresh_token),
-              email: clean(parsed.email || meta.email),
-              oid: clean(parsed.object_id || meta.object_id || meta.objectId),
-              tenant: clean(parsed.tenant_id || meta.tenant_id) || DEFAULT_SUBSTRATE_TENANT,
-            }
-            if (!creds.refresh_token || !creds.email || !creds.oid) {
+            const creds = credsOf({ key: raw, metadata: meta })
+            if (!creds) {
               return {
                 type: "failed",
                 error: "refresh_token, email, and object_id are required in the sign-in bundle",
               }
             }
+            if (creds.accountType && !["personal", "organization"].includes(creds.accountType)) {
+              return { type: "failed", error: "account_type must be personal or organization" }
+            }
             try {
-              const fresh = await exchangeRefreshToken(creds.refresh_token, { fetchImpl })
+              const fresh = await exchangeRefreshToken(creds.refresh_token, { creds, fetchImpl })
               const rotated = { ...creds, refresh_token: fresh.refreshToken }
-              try {
-                await fetchUsage({ token: fresh.accessToken, fetchImpl })
-              } catch (error) {
-                if (error?.status === 401) {
-                  return { type: "failed", error: "Microsoft rejected this account's token. Sign in again." }
+              if (creds.accountType !== "organization") {
+                try {
+                  await fetchUsage({ token: fresh.accessToken, fetchImpl })
+                } catch (error) {
+                  if (error?.status === 401) {
+                    return { type: "failed", error: "Microsoft rejected this account's token. Sign in again." }
+                  }
                 }
               }
               return {
@@ -251,7 +250,7 @@ export function createPlugin({
       async usage(getAuth) {
         const account = accountsOf(await getAuth())[0]
         const token = clean(account?.auth?.access)
-        if (!account || !token) return { windows: [] }
+        if (!account || !token || account.creds.accountType === "organization") return { windows: [] }
         const creds = { ...account.creds }
         try {
           const metering = await fetchUsage({ token, fetchImpl })

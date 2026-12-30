@@ -1,4 +1,4 @@
-// Credential shapes for the Microsoft consumer Copilot (copilot.com) sign-in.
+// Credential shapes for Microsoft 365 Copilot sign-in.
 //
 // The web sign-in produces a refresh token plus three identity fields the
 // ChatHub URL and UploadFile headers need: the account email, the substrate
@@ -39,11 +39,15 @@ export function parseBundle(input) {
     }
   }
   if (!obj || typeof obj !== "object") return {}
+  const accountType = clean(obj.account_type ?? obj.accountType)
+  const clientId = clean(obj.client_id ?? obj.clientId)
   return {
     refresh_token: clean(obj.refresh_token ?? obj.refreshToken ?? obj.refresh),
     email: clean(obj.email ?? obj.user ?? obj.account),
     object_id: clean(obj.object_id ?? obj.objectId ?? obj.oid),
-    tenant_id: clean(obj.tenant_id ?? obj.tenantId ?? obj.substrate_tenant_id ?? obj.substrateTenantId ?? obj.tenant),
+    tenant_id: clean(obj.tenant_id ?? obj.tenantId ?? obj.substrate_tenant_id ?? obj.substrateTenantId ?? obj.tenant ?? obj.tid),
+    ...(accountType ? { account_type: accountType } : {}),
+    ...(clientId ? { client_id: clientId } : {}),
   }
 }
 
@@ -53,6 +57,8 @@ export function bundleOf(creds) {
     email: creds.email,
     object_id: creds.oid,
     tenant_id: creds.tenant,
+    ...(creds.accountType ? { account_type: creds.accountType } : {}),
+    ...(creds.clientId ? { client_id: creds.clientId } : {}),
   }
 }
 
@@ -70,17 +76,15 @@ export function credsOf(auth) {
   // a legacy bundle left in key can hold an already-spent token.
   const refresh_token = clean(auth.refresh) || clean(bundle.refresh_token)
   const email = clean(bundle.email || meta.email || auth.email)
-  const oid = clean(bundle.object_id || meta.oid || meta.objectId || auth.accountId)
-  const tenant = clean(bundle.tenant_id || meta.tenant || meta.tenantId) || DEFAULT_SUBSTRATE_TENANT
+  const oid = clean(bundle.object_id || meta.oid || meta.objectId || meta.object_id || auth.accountId)
+  const accountType = clean(bundle.account_type)
+  const clientId = clean(bundle.client_id)
+  const tenant = clean(bundle.tenant_id || meta.tenant || meta.tenantId || meta.tenant_id) ||
+    (accountType === "organization" ? "" : DEFAULT_SUBSTRATE_TENANT)
   if (!refresh_token || !email || !oid) return null
-  return { refresh_token, email, oid, tenant }
+  return { refresh_token, email, oid, tenant, ...(accountType ? { accountType } : {}), ...(clientId ? { clientId } : {}) }
 }
 
 export function bundleObject(creds) {
-  return {
-    refresh_token: creds.refresh_token,
-    email: creds.email,
-    object_id: creds.oid,
-    tenant_id: creds.tenant,
-  }
+  return bundleOf(creds)
 }

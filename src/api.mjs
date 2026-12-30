@@ -1,9 +1,7 @@
-// Microsoft consumer Copilot (copilot.com) over pure protocol.
+// Microsoft 365 Copilot over HTTP and SignalR.
 //
-// Sign-in is a Microsoft account refresh token. Every exchange goes through
-// the broker-compatible token request with the brk_ query parameters and an
-// Origin header. It returns a substrate access token and rotates the refresh
-// token.
+// Personal sign-in uses the consumer broker request. Organization sign-in
+// exchanges the existing grant at the organization's Microsoft Entra tenant.
 //
 // Chat is the substrate SignalR hub:
 //   wss://substrate.office.com/m365Copilot/Chathub/<objectId>@<tenant>?…
@@ -17,7 +15,7 @@
 // docId and one messageAnnotations entry per uploaded image.
 
 import { randomBytes, randomUUID } from "node:crypto"
-import { CopilotError, clean } from "./creds.mjs"
+import { CopilotError, DEFAULT_SUBSTRATE_TENANT, clean } from "./creds.mjs"
 
 export const CLIENT_ID = "4765445b-32c6-49b0-83e6-1d93765276ca"
 export const MSA_TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad"
@@ -30,6 +28,10 @@ export const UPLOAD_URL = `${SUBSTRATE_ORIGIN}/m365Copilot/UploadFile`
 export const USAGE_URL = `${SUBSTRATE_ORIGIN}/m365Copilot/UsageStatus?scenario=OfficeWebFreeConsumerCopilot&product=Office`
 export const SCENARIO = "OfficeWebFreeConsumerCopilot"
 export const SOURCE = "officeweb"
+const ORGANIZATION_ORIGIN = "https://copilot.cloud.microsoft"
+const ORGANIZATION_SCENARIO = "OfficeWebIncludedCopilot"
+const ORGANIZATION_SCOPE = "openid profile offline_access https://substrate.office.com/sydney/.default"
+const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 export const USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
 
@@ -145,22 +147,34 @@ export function tokenUrl() {
   return url
 }
 
-export async function exchangeRefreshToken(refreshToken, { fetchImpl = globalThis.fetch } = {}) {
+export async function exchangeRefreshToken(refreshToken, { creds, fetchImpl = globalThis.fetch } = {}) {
+  const organization = creds?.accountType === "organization"
+  const tenant = organization ? clean(creds.tenant).toLowerCase() : ""
+  if (organization && (
+    ![tenant, creds.oid, creds.clientId].every((id) => UUID_PATTERN.test(id)) ||
+    tenant === MSA_TENANT_ID || tenant === DEFAULT_SUBSTRATE_TENANT
+  )) {
+    throw new CopilotError("Organization sign-in requires an organization tenant_id, object_id and client_id", {
+      status: 400,
+      code: "invalid_organization_credentials",
+    })
+  }
   const body = new URLSearchParams({
-    client_id: CLIENT_ID,
+    client_id: organization ? creds.clientId : CLIENT_ID,
     grant_type: "refresh_token",
     refresh_token: refreshToken,
-    scope: SYDNEY_SCOPE,
+    scope: organization ? ORGANIZATION_SCOPE : SYDNEY_SCOPE,
     client_info: "1",
   })
-  const res = await fetchImpl(tokenUrl(), {
+  const url = organization ? new URL(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`) : tokenUrl()
+  const res = await fetchImpl(url, {
     method: "POST",
     headers: {
       "content-type": "application/x-www-form-urlencoded",
-      origin: ORIGIN,
-      referer: `${ORIGIN}/`,
+      ...(organization ? { "x-anchormailbox": `Oid:${creds.oid}@${tenant}` } : { origin: ORIGIN, referer: `${ORIGIN}/` }),
       "user-agent": USER_AGENT,
     },
+    redirect: "error",
     body,
   })
   const text = await res.text()
@@ -204,19 +218,24 @@ export async function uploadImage(
   { fetchImpl = globalThis.fetch } = {},
 ) {
   const name = clean(fileName) || "image.png"
-  const form = new FormData()
+  const organization = creds.accountType === "organization"
+  const form = organization ? new URLSearchParams() : new FormData()
   form.append("scenario", "UploadImage")
   form.append("conversationId", conversationId)
   form.append("FileBase64", dataUrl)
   form.append("optionsSets", "cwcgptvsan")
-  form.append("FileName", name)
+  if (organization) {
+    form.append("optionsSets", "flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch")
+  } else {
+    form.append("FileName", name)
+  }
   const res = await fetchImpl(UPLOAD_URL, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
-      origin: ORIGIN,
-      "x-scenario": SCENARIO,
-      "x-anchormailbox": `MSA:${creds.email}`,
+      ...(organization
+        ? { origin: ORGANIZATION_ORIGIN, referer: `${ORGANIZATION_ORIGIN}/`, "x-scenario": ORGANIZATION_SCENARIO }
+        : { origin: ORIGIN, "x-scenario": SCENARIO, "x-anchormailbox": `MSA:${creds.email}` }),
       "x-variants": "feature.EnableImageSupportInUploadFile",
       "user-agent": USER_AGENT,
     },
@@ -247,21 +266,23 @@ export async function uploadImage(
 
 // ---- chat request / URL --------------------------------------------------
 
-export function buildChatUrl({ creds, token, conversationId }) {
+export function buildChatUrl({ creds, token, conversationId, requestId, clientSessionId }) {
   const hex = randomBytes(16).toString("hex")
   const sessionId = hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5")
+  const organization = creds.accountType === "organization"
+  const chatRequestId = organization ? (requestId || sessionId) : hex
   const q = new URLSearchParams({
-    scenario: SCENARIO,
-    source: SOURCE,
+    scenario: organization ? ORGANIZATION_SCENARIO : SCENARIO,
+    source: organization ? JSON.stringify(SOURCE) : SOURCE,
     product: "Office",
     agentHost: "Bizchat.FullScreen",
-    licenseType: "Free",
+    licenseType: organization ? "Starter" : "Free",
     isEdu: "false",
     agent: "web",
-    chatsessionid: hex,
-    XRoutingParameterSessionKey: creds.oid,
-    clientrequestid: hex,
-    "X-SessionId": sessionId,
+    chatsessionid: chatRequestId,
+    XRoutingParameterSessionKey: organization ? chatRequestId : creds.oid,
+    clientrequestid: chatRequestId,
+    "X-SessionId": organization ? (clientSessionId || sessionId) : sessionId,
     ConversationId: conversationId,
     access_token: token,
   })
@@ -277,8 +298,17 @@ export function buildChatRequest({
   isStartOfSession = true,
   optionsSets = DEFAULT_OPTIONS_SETS,
   tone,
+  accountType,
 }) {
+  const organization = accountType === "organization"
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const clientInfo = {
+    clientPlatform: organization ? "mcmcopilot-web" : "web",
+    clientAppName: "Office",
+    clientSessionId,
+    clientAppType: "Web",
+    ...(organization ? { clientEntrypoint: "mcmcopilot-officeweb", productEntryPoint: "ChatPanel" } : {}),
+  }
   const message = {
     author: "user",
     inputMethod: "Keyboard",
@@ -289,10 +319,11 @@ export function buildChatRequest({
     locale: "en-us",
     messageType: "Chat",
     adaptiveCards: [],
-    experienceType: 0,
+    experienceType: organization ? "Default" : 0,
+    ...(organization ? { clientInfo } : {}),
   }
   if (images.length) {
-    message.imageUrl = images[0].docId
+    if (!organization) message.imageUrl = images[0].docId
     message.messageAnnotations = images.map((img) => ({
       id: img.docId,
       text: img.fileName,
@@ -317,14 +348,10 @@ export function buildChatRequest({
     threadLevelGptId: {},
     options: {},
     extraExtensionParameters: {},
-    isStartOfSession,
+    isStartOfSession: organization ? false : isStartOfSession,
     locale: "en-us",
-    clientInfo: {
-      clientPlatform: "web",
-      clientAppName: "Office",
-      clientSessionId,
-      clientAppType: "Web",
-    },
+    clientInfo,
+    ...(organization ? { sessionId: clientSessionId, clientCorrelationId: requestId } : {}),
     ...(tone ? { tone } : {}),
     message,
     gptDefinitions: [],
@@ -465,7 +492,7 @@ export async function runChat({
   WebSocketImpl = globalThis.WebSocket,
   timeouts = {},
 }) {
-  const request = buildChatRequest({ conversationId, text, images, requestId, isStartOfSession, optionsSets, tone })
+  const request = buildChatRequest({ conversationId, text, images, requestId, isStartOfSession, optionsSets, tone, accountType: creds.accountType })
   return await runChatRequest({ creds, token, request, signal, onDelta, WebSocketImpl, timeouts })
 }
 
@@ -487,7 +514,13 @@ export async function runChatRequest({
   // measures silence between frames, and the outer timer caps the turn.
   const idleTimeoutMs = timeouts.idle ?? timeouts.turn ?? 180_000
   const maxTurnMs = timeouts.max ?? Math.max(600_000, idleTimeoutMs)
-  const url = buildChatUrl({ creds, token, conversationId: request.conversationId })
+  const url = buildChatUrl({
+    creds,
+    token,
+    conversationId: request.conversationId,
+    requestId: request.requestId,
+    clientSessionId: request.clientInfo?.clientSessionId,
+  })
   const invocationId = randomUUID()
   const acc = createAnswerAccumulator(onDelta)
 
@@ -540,7 +573,9 @@ export async function runChatRequest({
     signal?.addEventListener?.("abort", onAbort, { once: true })
 
     try {
-      ws = new WebSocketImpl(url)
+      ws = creds.accountType === "organization"
+        ? new WebSocketImpl(url, { headers: { origin: ORGANIZATION_ORIGIN, "user-agent": USER_AGENT } })
+        : new WebSocketImpl(url)
     } catch (error) {
       return fail(new CopilotError(`Could not open Copilot WebSocket: ${error?.message ?? error}`, { status: 502, code: "ws_open" }))
     }
