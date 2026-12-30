@@ -28,9 +28,11 @@ export const UPLOAD_URL = `${SUBSTRATE_ORIGIN}/m365Copilot/UploadFile`
 export const USAGE_URL = `${SUBSTRATE_ORIGIN}/m365Copilot/UsageStatus?scenario=OfficeWebFreeConsumerCopilot&product=Office`
 export const SCENARIO = "OfficeWebFreeConsumerCopilot"
 export const SOURCE = "officeweb"
+export const TOKEN_REFRESH_LEAD_MS = 120_000
 const ORGANIZATION_ORIGIN = "https://copilot.cloud.microsoft"
 const ORGANIZATION_SCENARIO = "OfficeWebIncludedCopilot"
 const ORGANIZATION_SCOPE = "openid profile offline_access https://substrate.office.com/sydney/.default"
+const GATEWAY_DEVICE_CLIENT_ID = "d3590ed6-52b3-4102-aeff-aad2292ab01c"
 const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 export const USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
@@ -147,32 +149,62 @@ export function tokenUrl() {
   return url
 }
 
-export async function exchangeRefreshToken(refreshToken, { creds, fetchImpl = globalThis.fetch } = {}) {
-  const organization = creds?.accountType === "organization"
-  const tenant = organization ? clean(creds.tenant).toLowerCase() : ""
-  if (organization && (
+function organizationTenant(creds) {
+  if (creds?.accountType !== "organization") return ""
+  const tenant = clean(creds.tenant).toLowerCase()
+  if (
     ![tenant, creds.oid, creds.clientId].every((id) => UUID_PATTERN.test(id)) ||
     tenant === MSA_TENANT_ID || tenant === DEFAULT_SUBSTRATE_TENANT
-  )) {
+  ) {
     throw new CopilotError("Organization sign-in requires an organization tenant_id, object_id and client_id", {
       status: 400,
       code: "invalid_organization_credentials",
     })
   }
+  return tenant
+}
+
+function organizationTokenExpiry(accessToken, fallback) {
+  const parts = accessToken.split(".")
+  if (parts.length !== 3) return fallback
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"))
+    const jwtExpiry = Number(payload.exp) * 1000
+    if (Number.isFinite(jwtExpiry) && jwtExpiry > 0 && Math.abs(jwtExpiry - fallback) > 60_000) return jwtExpiry
+  } catch {
+    // Some Microsoft access tokens are opaque to the client.
+  }
+  return fallback
+}
+
+export async function signInTokens(creds, { fetchImpl = globalThis.fetch } = {}) {
+  if (creds.accountType === "organization" && creds.accessToken && creds.expiresAt > Date.now() + TOKEN_REFRESH_LEAD_MS) {
+    organizationTenant(creds)
+    return { accessToken: creds.accessToken, refreshToken: creds.refresh_token, expiresAt: creds.expiresAt }
+  }
+  return exchangeRefreshToken(creds.refresh_token, { creds, fetchImpl })
+}
+
+export async function exchangeRefreshToken(refreshToken, { creds, fetchImpl = globalThis.fetch } = {}) {
+  const tenant = organizationTenant(creds)
+  const organization = Boolean(tenant)
   const body = new URLSearchParams({
     client_id: organization ? creds.clientId : CLIENT_ID,
     grant_type: "refresh_token",
     refresh_token: refreshToken,
     scope: organization ? ORGANIZATION_SCOPE : SYDNEY_SCOPE,
-    client_info: "1",
   })
-  const url = organization ? new URL(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`) : tokenUrl()
+  if (!organization) body.set("client_info", "1")
+  // Match the gateway's default authorities for its browser and device flows.
+  const authority = organization && creds.clientId.toLowerCase() === GATEWAY_DEVICE_CLIENT_ID ? "common" : tenant
+  const url = organization ? new URL(`https://login.microsoftonline.com/${authority}/oauth2/v2.0/token`) : tokenUrl()
   const res = await fetchImpl(url, {
     method: "POST",
     headers: {
       "content-type": "application/x-www-form-urlencoded",
-      ...(organization ? { "x-anchormailbox": `Oid:${creds.oid}@${tenant}` } : { origin: ORIGIN, referer: `${ORIGIN}/` }),
-      "user-agent": USER_AGENT,
+      ...(organization
+        ? { "x-anchormailbox": `Oid:${creds.oid}@${tenant}` }
+        : { origin: ORIGIN, referer: `${ORIGIN}/`, "user-agent": USER_AGENT }),
     },
     redirect: "error",
     body,
@@ -195,10 +227,11 @@ export async function exchangeRefreshToken(refreshToken, { creds, fetchImpl = gl
       signIn: expired ? "expired" : undefined,
     })
   }
+  const expiresAt = Date.now() + (Number(json.expires_in) || 3600) * 1000
   return {
     accessToken: json.access_token,
     refreshToken: clean(json.refresh_token) || refreshToken,
-    expiresAt: Date.now() + (Number(json.expires_in) || 3600) * 1000,
+    expiresAt: organization ? organizationTokenExpiry(json.access_token, expiresAt) : expiresAt,
   }
 }
 

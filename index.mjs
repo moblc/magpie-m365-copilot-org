@@ -12,9 +12,11 @@
 
 import { randomUUID } from "node:crypto"
 import {
+  TOKEN_REFRESH_LEAD_MS,
   exchangeRefreshToken,
   fetchUsage,
   runChat,
+  signInTokens,
   uploadImage,
   usageWindows,
 } from "./src/api.mjs"
@@ -102,7 +104,7 @@ export function createPlugin({
       // magpie renews the sign-in before its end, once per account, from
       // the background keep-alive and before requests, models and usage;
       // every exchange rotates the refresh token.
-      refreshLead: 10 * 60 * 1000,
+      refreshLead: TOKEN_REFRESH_LEAD_MS,
       rotating: true,
       async refresh(auth) {
         const creds = credsOf(auth)
@@ -131,7 +133,7 @@ export function createPlugin({
             {
               type: "text",
               key: "bundle",
-              message: "Sign-in bundle JSON (organization accounts also require account_type, tenant_id and client_id)",
+              message: "Sign-in JSON (paste one M365-Copilot2API account export or a Copilot sign-in bundle)",
             },
           ],
           async authorize(inputs = {}) {
@@ -148,7 +150,7 @@ export function createPlugin({
               return { type: "failed", error: "account_type must be personal or organization" }
             }
             try {
-              const fresh = await exchangeRefreshToken(creds.refresh_token, { creds, fetchImpl })
+              const fresh = await signInTokens(creds, { fetchImpl })
               const rotated = { ...creds, refresh_token: fresh.refreshToken }
               if (creds.accountType !== "organization") {
                 try {

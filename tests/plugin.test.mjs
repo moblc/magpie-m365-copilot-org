@@ -97,6 +97,18 @@ const ORGANIZATION_BUNDLE = {
   tenant_id: "00000000-0000-0000-0000-000000000003",
   client_id: "00000000-0000-0000-0000-000000000004",
 }
+function gatewayAccount(expiresAt = new Date(Date.now() + 30 * 60_000).toISOString(), clientId = ORGANIZATION_BUNDLE.client_id) {
+  return {
+    id: "cache-account-id",
+    email: ORGANIZATION_BUNDLE.email,
+    accessToken: "cached-organization-access",
+    refreshToken: ORGANIZATION_BUNDLE.refresh_token,
+    expiresAt,
+    oid: ORGANIZATION_BUNDLE.object_id,
+    tid: ORGANIZATION_BUNDLE.tenant_id,
+    clientId,
+  }
+}
 const PNG = "data:image/png;base64,iVBORw0KGgo="
 
 function json(body, status = 200) {
@@ -511,9 +523,57 @@ describe("plugin", () => {
       expect(call.init.body.get("client_id")).toBe(ORGANIZATION_BUNDLE.client_id)
       expect(call.init.body.get("scope")).toContain("https://substrate.office.com/sydney/.default")
       expect(call.init.body.get("refresh_token")).toBe(index === 0 ? "rt-1" : "rt-2")
+      expect(call.init.body.has("client_info")).toBe(false)
+      expect(call.init.headers["x-anchormailbox"]).toBe(`Oid:${ORGANIZATION_BUNDLE.object_id}@${ORGANIZATION_BUNDLE.tenant_id}`)
       expect(call.init.headers.origin).toBeUndefined()
       expect(call.init.redirect).toBe("error")
     }
+  })
+
+  test("gateway account import keeps valid cached access and uses the existing model routes", async () => {
+    const { plugin, fetch, ws } = makePlugin()
+    const account = gatewayAccount()
+    const result = await plugin.auth.methods[0].authorize({ bundle: JSON.stringify(account) })
+    expect(result).toMatchObject({
+      type: "success",
+      access: account.accessToken,
+      refresh: account.refreshToken,
+      expires: Date.parse(account.expiresAt),
+      accountId: account.oid,
+    })
+    expect(JSON.parse(result.key)).toEqual(ORGANIZATION_BUNDLE)
+    expect(fetch.calls).toHaveLength(0)
+    const response = await callChat(plugin, async () => ({ ...result, type: "oauth" }), {
+      model: "m365-copilot/thinking",
+      messages: [{ role: "user", content: "Hello" }],
+    })
+    expect(response.status).toBe(200)
+    expect(ws.last.chatRequest.tone).toBe("Reasoning")
+    expect(new URL(ws.last.url).searchParams.get("access_token")).toBe(account.accessToken)
+    expect(fetch.calls).toHaveLength(0)
+  })
+
+  test("expired gateway access refreshes with the original client and its flow authority", async () => {
+    const { plugin, fetch } = makePlugin()
+    const deviceClient = "d3590ed6-52b3-4102-aeff-aad2292ab01c"
+    const expired = new Date(Date.now() - 60_000).toISOString()
+    for (const [clientId, tenant] of [[ORGANIZATION_BUNDLE.client_id, ORGANIZATION_BUNDLE.tenant_id], [deviceClient, "common"]]) {
+      const result = await plugin.auth.methods[0].authorize({ key: JSON.stringify(gatewayAccount(expired, clientId)) })
+      expect(result).toMatchObject({ type: "success", access: "access-1", refresh: "rt-2" })
+      expect(fetch.calls.at(-1).url).toBe(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`)
+      expect(fetch.calls.at(-1).init.body.get("client_id")).toBe(clientId)
+    }
+    expect(fetch.calls).toHaveLength(2)
+  })
+
+  test("organization renewal uses the token expiry when it differs from the response lifetime", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 900
+    const payload = Buffer.from(JSON.stringify({ exp })).toString("base64url")
+    const fetchImpl = async () => json({ access_token: `header.${payload}.signature`, expires_in: 3600 })
+    const plugin = createPlugin({ fetchImpl })
+    const refreshed = await plugin.auth.refresh(oauthRecord({ key: JSON.stringify(ORGANIZATION_BUNDLE) }))
+    expect(refreshed.expires).toBe(exp * 1000)
+    expect(refreshed.refresh).toBe(ORGANIZATION_BUNDLE.refresh_token)
   })
 
   test("organization sign-in rejects invalid tenant or missing client before sending credentials", async () => {
@@ -522,6 +582,8 @@ describe("plugin", () => {
       const result = await plugin.auth.methods[0].authorize({ bundle: { ...ORGANIZATION_BUNDLE, ...override } })
       expect(result).toMatchObject({ type: "failed", error: expect.stringContaining("Organization sign-in requires") })
     }
+    const cached = await plugin.auth.methods[0].authorize({ bundle: { ...gatewayAccount(), tid: "https://example.test" } })
+    expect(cached).toMatchObject({ type: "failed", error: expect.stringContaining("Organization sign-in requires") })
     expect(fetch.calls).toHaveLength(0)
   })
 

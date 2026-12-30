@@ -56,9 +56,30 @@ client. `email` and `object_id` identify the account. `object_id` is the
 substrate account id used in the ChatHub path. `tenant_id` is optional and
 defaults to the consumer substrate tenant shown above.
 
-For an organization account, use a token obtained through your organization's
-authorized Copilot sign-in. Include `account_type`, the Microsoft Entra tenant
-and object IDs, and the client ID of the application that obtained the token.
+For an organization account, paste a single account object from
+`M365-Copilot2API`. Copy the same JSON into both fields if Magpie shows a
+second login field. The plugin recognizes the export's field names directly.
+
+```json
+{
+  "email": "user@example.org",
+  "accessToken": "cached-organization-access-token",
+  "refreshToken": "refresh-token-from-organization-sign-in",
+  "expiresAt": "2027-01-01T00:00:00Z",
+  "oid": "00000000-0000-0000-0000-000000000001",
+  "tid": "00000000-0000-0000-0000-000000000002",
+  "clientId": "00000000-0000-0000-0000-000000000003"
+}
+```
+
+Magpie imports the cached `accessToken` if it has more than two minutes left
+and stores its original expiry. When renewal is due, the plugin uses the
+exported OAuth client ID, tenant and refresh token. A browser client renews
+at the tenant-specific Microsoft endpoint. The gateway's default device-code
+client renews at the Microsoft `common` endpoint.
+
+The earlier refresh-token-only organization bundle is still accepted. It
+renews during import because the bundle carries no cached access token.
 
 ```json
 {
@@ -98,9 +119,9 @@ exchange result as an OAuth record and renews it before expiry:
 }
 ```
 
-During sign-in, the plugin exchanges the refresh token and checks
-`UsageStatus` for personal accounts. Microsoft rotates the refresh token on each exchange. The plugin
-declares `auth.refresh`, `auth.refreshLead` (10 minutes) and `auth.rotating`.
+For personal accounts, sign-in exchanges the refresh token and checks
+`UsageStatus`. The plugin declares `auth.refresh`, `auth.refreshLead`
+(two minutes) and `auth.rotating`.
 magpie calls `auth.refresh` before the access token expires, from its background
 keep-alive or before a request, models or usage read, and saves the returned
 `access`, `refresh`, `expires`, `key` and `metadata` atomically. The loader uses

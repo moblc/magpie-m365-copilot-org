@@ -21,8 +21,8 @@ export class CopilotError extends Error {
 export const clean = (v) => (typeof v === "string" ? v.trim() : "")
 
 // parseBundle accepts a JSON bundle string, an object, or a bare refresh
-// token string. Fields that are missing stay empty so the caller can fall
-// back to metadata.
+// token string. A M365-Copilot2API account export uses camelCase token keys
+// and oid/tid and carries the currently cached access token and its expiry.
 export function parseBundle(input) {
   let obj = input
   if (typeof input === "string") {
@@ -39,8 +39,11 @@ export function parseBundle(input) {
     }
   }
   if (!obj || typeof obj !== "object") return {}
-  const accountType = clean(obj.account_type ?? obj.accountType)
+  const gatewayAccount = [obj.refreshToken, obj.clientId, obj.oid, obj.tid].every((field) => clean(field))
+  const accountType = clean(obj.account_type ?? obj.accountType) || (gatewayAccount ? "organization" : "")
   const clientId = clean(obj.client_id ?? obj.clientId)
+  const accessToken = clean(obj.access_token ?? obj.accessToken)
+  const expiresAt = obj.expires_at ?? obj.expiresAt
   return {
     refresh_token: clean(obj.refresh_token ?? obj.refreshToken ?? obj.refresh),
     email: clean(obj.email ?? obj.user ?? obj.account),
@@ -48,6 +51,7 @@ export function parseBundle(input) {
     tenant_id: clean(obj.tenant_id ?? obj.tenantId ?? obj.substrate_tenant_id ?? obj.substrateTenantId ?? obj.tenant ?? obj.tid),
     ...(accountType ? { account_type: accountType } : {}),
     ...(clientId ? { client_id: clientId } : {}),
+    ...(accessToken ? { access_token: accessToken, expires_at: expiresAt } : {}),
   }
 }
 
@@ -82,7 +86,12 @@ export function credsOf(auth) {
   const tenant = clean(bundle.tenant_id || meta.tenant || meta.tenantId || meta.tenant_id) ||
     (accountType === "organization" ? "" : DEFAULT_SUBSTRATE_TENANT)
   if (!refresh_token || !email || !oid) return null
-  return { refresh_token, email, oid, tenant, ...(accountType ? { accountType } : {}), ...(clientId ? { clientId } : {}) }
+  return {
+    refresh_token, email, oid, tenant,
+    ...(accountType ? { accountType } : {}),
+    ...(clientId ? { clientId } : {}),
+    ...(bundle.access_token ? { accessToken: bundle.access_token, expiresAt: Date.parse(bundle.expires_at) } : {}),
+  }
 }
 
 export function bundleObject(creds) {
